@@ -10,11 +10,11 @@
 
 ## Production overview
 
-I designed and implemented this Azure API Management (APIM) gateway for an enterprise security team. **The gateway is in production**, controlling access to account management and automated identity response workflows.
+This **production API gateway** controls access to an enterprise security team's account management and automated identity response workflows. Azure API Management (APIM) enforces access policies for internal applications, engineering tools, and security automation systems.
 
-The organization's account management application, internal engineering tools, and security automation systems use the same Azure Function App. Each requires different privileges. I separated access by client group at the gateway so that permission to look up or update an account does not automatically grant permission to trigger an automated response.
+Both workflows run in a shared Azure Function App. The gateway assigns permissions by client group so that access to account lookup and update operations does not automatically grant permission to trigger an automated response.
 
-I built reusable Terraform modules to manage API definitions, subscriptions, access policies, and backend routing. The configuration also provisions Azure Key Vault and Application Insights. These changes can be deployed independently of the existing APIM service and Function App.
+Reusable Terraform modules manage API definitions, subscriptions, access policies, and backend routing. The configuration also provisions Azure Key Vault and Application Insights. Gateway configuration changes can be deployed independently of the existing APIM service and Function App.
 
 ## System architecture
 
@@ -88,6 +88,288 @@ For an account lookup, APIM validates the application's subscription, source net
 
 The automated response API excludes the account application's product from its approved list. APIM rejects requests made with that subscription before they reach the response handler.
 
+## How Terraform builds gateway policies
+
+Terraform renders XML policies from three templates. The product template defines caller checks, the API template applies rules shared by all routes, and the operation template maps each route to a backend handler. **Terraform renders the configuration during deployment. APIM evaluates the resulting policies on each request.**
+
+The examples follow an account lookup from its Terraform definition to the request APIM sends to Azure Functions.
+
+### 1. Define a route and generate the APIM operation
+
+Each API declaration supplies an `operations` map to `modules/api`. The map key identifies the operation in Terraform and APIM. The client path and backend path are separate inputs.
+
+<details>
+<summary>API inputs and lookup route</summary>
+
+```hcl
+allowed_products = ["account-app", "engineering"]
+
+api_fragments = [
+  "remove-subscription-header",
+  "backend-managed-identity"
+]
+
+operations = {
+  lookup = {
+    display_name  = "Account lookup"
+    method        = "POST"
+    frontend_path = "/lookup"
+    backend_path  = "/api/accounts"
+  }
+}
+```
+
+</details>
+
+In `modules/api/main.tf`, Terraform creates one operation per map entry.
+
+<details>
+<summary>APIM operation resource</summary>
+
+```hcl
+resource "azurerm_api_management_api_operation" "operations" {
+  for_each     = var.operations
+  operation_id = each.key
+  api_name     = azurerm_api_management_api.this.name
+  display_name = each.value.display_name
+  method       = each.value.method
+  url_template = each.value.frontend_path
+}
+```
+
+</details>
+
+The operation policy uses the same map key to retrieve `backend_path`. This lets the account API expose several client routes while directing them to one handler. A backend path change can leave the client contract intact.
+
+### 2. Render product policies from ordered fragments
+
+In `modules/product/policies.tf`, the product module passes XML-escaped inputs and an ordered list of fragment names to `templatefile()`. A product managed outside the module retains its existing policy.
+
+<details>
+<summary>Product policy template inputs</summary>
+
+```hcl
+count = var.create_product ? 1 : 0
+
+xml_content = templatefile("${path.module}/policy.xml.tftpl", {
+  inputs    = local.xml_inputs
+  fragments = [for name in var.fragments : local.xml_fragments[name]]
+})
+```
+
+</details>
+
+The inbound section of `modules/product/policy.xml.tftpl` uses two Terraform loops. The first defines variables that the fragments can read. The second includes the fragments in the order supplied by the product.
+
+<details>
+<summary>Product inbound policy template</summary>
+
+```xml
+<inbound>
+  <base />
+%{ for name, value in inputs ~}
+  <set-variable name="${name}" value="${value}" />
+%{ endfor ~}
+%{ for fragment in fragments ~}
+  <include-fragment fragment-id="${fragment}" />
+%{ endfor ~}
+</inbound>
+```
+
+</details>
+
+For a product with a network check followed by an identity check, the rendered XML takes this form.
+
+<details>
+<summary>Rendered product policy</summary>
+
+```xml
+<inbound>
+  <base />
+  <set-variable name="allowedClientId" value="example-client" />
+  <include-fragment fragment-id="application-network" />
+  <include-fragment fragment-id="allowed-identity" />
+</inbound>
+```
+
+</details>
+
+The template writes references to shared APIM fragments. The XML implementation of each check lives in `fragments/`, so products can reuse the same check with different inputs.
+
+### 3. Turn approved product IDs into an API authorization check
+
+In `modules/api/main.tf`, a nonempty product list enables the authorization check. Terraform reads each product's metadata and verifies that the product requires a subscription. The API module also rejects an API that enables the check while making its own subscription optional.
+
+<details>
+<summary>Terraform condition for approved products</summary>
+
+```hcl
+has_product_guard = length(var.allowed_products) > 0
+```
+
+</details>
+
+The API module sorts the validated IDs and surrounds each with delimiters. In `api-policy.xml.tftpl`, the conditional inserts the authorization fragment before the network filter and the API's configured fragments.
+
+<details>
+<summary>API policy template condition</summary>
+
+```xml
+%{ if has_product_guard ~}
+  <include-fragment fragment-id="${product_guard_fragment}" />
+%{ endif ~}
+```
+
+</details>
+
+For the lookup example, the relevant portion of the rendered inbound policy is shown below.
+
+<details>
+<summary>Rendered API fragment order</summary>
+
+```xml
+<set-variable name="allowedProductIds" value="|account-app|engineering|" />
+<include-fragment fragment-id="require-approved-product" />
+<include-fragment fragment-id="internal-network" />
+<include-fragment fragment-id="remove-subscription-header" />
+<include-fragment fragment-id="backend-managed-identity" />
+```
+
+</details>
+
+At request time, the fragment first checks for a subscription, product context, and the configured variable. Its final rejection condition uses an APIM C# policy expression.
+
+<details>
+<summary>Product ID check in C#</summary>
+
+```csharp
+string allowed = context.Variables["allowedProductIds"] as string;
+string productId = context.Product.Id;
+
+return String.IsNullOrEmpty(allowed) ||
+       String.IsNullOrEmpty(productId) ||
+       !allowed.Contains("|" + productId + "|");
+```
+
+</details>
+
+The delimiters prevent a partial match. For example, `account` cannot match `account-app`. If the rejection condition evaluates to true, the fragment returns HTTP 403 before backend authentication.
+
+### 4. Resolve backend credentials and rewrite the request path
+
+For a Function backend, `modules/api/backend.tf` reads the Function App authentication settings to determine the token audience. Terraform checks that each operation inherits or declares exactly one managed identity fragment. APIM uses the audience at request time to obtain a token.
+
+<details>
+<summary>Managed identity policy fragment</summary>
+
+```xml
+<authentication-managed-identity
+    resource='@((string)context.Variables["backendAudience"])'
+    ignore-error="false" />
+```
+
+</details>
+
+The Function key follows a separate path. The APIM named value references a versionless Key Vault secret ID. In `modules/api/policies.tf`, Terraform wraps the named value's display name in double braces for APIM.
+
+<details>
+<summary>Terraform named value reference</summary>
+
+```hcl
+function_key = "{{${local.effective_function_key_named_value}}}"
+```
+
+</details>
+
+The Function branch of `operation-policy.xml.tftpl` receives the reference as `secret` and the operation's route as `backend_path`.
+
+<details>
+<summary>Function routing template</summary>
+
+```xml
+<set-query-parameter name="subscription-key" exists-action="delete" />
+%{ if function_backend ~}
+  <set-header name="x-functions-key" exists-action="override">
+    <value>${secret}</value>
+  </set-header>
+  <set-query-parameter name="code" exists-action="delete" />
+  <rewrite-uri template="${backend_path}" copy-unmatched-params="true" />
+%{ endif ~}
+```
+
+</details>
+
+For the lookup operation, Terraform produces the following XML.
+
+<details>
+<summary>Rendered lookup operation policy</summary>
+
+```xml
+<set-query-parameter name="subscription-key" exists-action="delete" />
+<set-header name="x-functions-key" exists-action="override">
+  <value>{{example-function-key}}</value>
+</set-header>
+<set-query-parameter name="code" exists-action="delete" />
+<rewrite-uri template="/api/accounts" copy-unmatched-params="true" />
+```
+
+</details>
+
+The deployed policy contains the named value reference. APIM resolves it when setting the backend header. The policy removes the client's subscription key and Function code from the query string while preserving unrelated parameters.
+
+### 5. Test the generated XML and reject invalid configurations
+
+The Terraform tests use mock providers to inspect planned policy XML without deploying a gateway. The tests in `tests/api.tftest.hcl` verify the approved product list and the order of policy fragments.
+
+<details>
+<summary>Terraform assertion for fragment order</summary>
+
+```hcl
+assert {
+  condition = (
+    strcontains(
+      azurerm_api_management_api_policy.this.xml_content,
+      "value=\"|engineering|\""
+    ) &&
+    join(",", flatten(regexall(
+      "fragment-id=\"([^\"]+)\"",
+      azurerm_api_management_api_policy.this.xml_content
+    ))) == join(",", [
+      "require-approved-product",
+      "internal-network",
+      "remove-subscription-header",
+      "backend-managed-identity"
+    ])
+  )
+  error_message = "Verify the approved product list and fragment order."
+}
+```
+
+</details>
+
+A separate test expects the API resource's precondition to fail when an approved product list is paired with optional subscriptions.
+
+<details>
+<summary>Terraform test for optional subscriptions</summary>
+
+```hcl
+run "guard_rejects_subscription_optional_api" {
+  command = plan
+  module { source = "./modules/api" }
+
+  variables {
+    allowed_products      = ["engineering"]
+    subscription_required = false
+  }
+
+  expect_failures = [azurerm_api_management_api.this]
+}
+```
+
+</details>
+
+Together, these tests check both the policy that Terraform would publish and a configuration that must stop before deployment.
+
 ## Security and operational design
 
 ### Policy inheritance
@@ -110,7 +392,7 @@ The service-wide diagnostic configuration masks query parameters on incoming and
 
 The Terraform configuration preserves existing client routes and uses resource imports and address migrations to bring existing resources under module management. Before managing gateway resources, Terraform checks that the APIM managed identity matches the expected principal. Lifecycle rules protect the vault, registered backend, and diagnostic resources from accidental destruction during a Terraform change.
 
-I also built a read-only PowerShell validator to check the running gateway independently of Terraform state. It can flag broad subscriptions and missing policy inheritance even when someone made the change outside Terraform.
+A read-only PowerShell validator checks the running gateway independently of Terraform state. It flags overly broad subscriptions and missing policy inheritance, including changes made outside Terraform.
 
 | Check | Coverage |
 | --- | --- |
@@ -147,7 +429,3 @@ config/             Environment-specific Azure configuration
 scripts/            Function App provisioning and live gateway validation
 tests/              Terraform module tests and Python tests for operational scripts
 ```
-
-### Publication notes
-
-This write-up describes the production architecture. To protect the organization's confidentiality, it uses generic client and service names and omits tenant and resource identifiers, network ranges, endpoint addresses, and credentials.
