@@ -88,6 +88,80 @@ For an account lookup, APIM validates the application's subscription, source net
 
 The automated response API excludes the account application's product from its approved list. APIM rejects requests made with that subscription before they reach the response handler.
 
+## Security & Design FAQ
+
+**What prevents an application authorized for account management from triggering an automated security response?**
+
+Each client group uses a subscription associated with a specific APIM product. Each API independently enforces an approved-product list, preventing clients from accessing APIs outside their assigned permissions.
+
+**What happens if someone obtains a valid API subscription key?**
+
+A subscription key alone does not guarantee access. Requests must also satisfy applicable source network restrictions, approved-product checks, and Microsoft Entra identity validation where configured.
+
+**What prevents an all-access or API-scoped subscription from bypassing product-level security?**
+
+The API policy returns HTTP 403 when a request lacks an approved product context. The read-only validator flags active subscriptions outside product scope and verifies that the built-in all-access subscription is suspended.
+
+**What prevents someone from bypassing APIM and calling the Function App directly?**
+
+The Function App is configured to accept requests only from the API gateway's managed identity through Microsoft Entra authentication. A Function key is required as an additional security layer, but possession of that key alone cannot bypass the managed identity requirement.
+
+**How does APIM authenticate to backend services without storing credentials in its policy definitions?**
+
+APIM uses its managed identity to obtain Microsoft Entra access tokens. The additional Function key is retrieved through a Key Vault-backed named value rather than embedded directly in the policy.
+
+**What prevents clients from injecting their own backend credentials?**
+
+APIM removes client subscription credentials and Function key query parameters before forwarding requests. It replaces the Function key header with its configured backend credential and uses its own managed identity for backend authentication.
+
+**How can backend credentials be updated without rewriting API policies?**
+
+API policies reference a Key Vault-backed named value instead of a hardcoded secret. The versionless secret reference allows APIM to retrieve updated secret versions without changing the underlying policies.
+
+**What prevents unauthorized access to stored secrets?**
+
+Azure Key Vault enforces role-based access control and network restrictions. APIM receives permission to read secrets, while the infrastructure deployment identity receives separate secret management permissions. Purge protection prevents permanent deletion during the retention period.
+
+**How are both client-specific and API-specific restrictions enforced?**
+
+Product policies define the conditions under which a particular client may connect, while API policies independently determine which products may access that API. A request must satisfy both sets of requirements before reaching the backend.
+
+**What prevents individual API operations from skipping security checks?**
+
+Operation policies inherit their parent policies through APIM's `<base />` element. This allows individual operations to customize routing without removing inherited authentication and authorization requirements. A read-only validator checks for missing policy inheritance.
+
+**How is sensitive account information protected in diagnostic logs?**
+
+Service-wide diagnostics mask request query parameters, and the automated response API explicitly disables request and response body capture. This preserves operational visibility while reducing the risk of exposing sensitive account information and credentials.
+
+**What happens if a developer accidentally makes subscriptions optional on a protected API?**
+
+Terraform rejects configurations that combine approved-product enforcement with optional subscriptions. It also verifies that approved products themselves require subscriptions.
+
+**How is the correct order of security controls verified before deployment?**
+
+Terraform tests inspect the generated XML policies using mock providers. These tests verify that product authorization and network restrictions appear before backend authentication, without deploying or modifying Azure resources.
+
+**How are security misconfigurations detected when someone makes changes directly in the Azure portal?**
+
+A read-only PowerShell validator independently examines the deployed gateway for overly permissive subscriptions, missing policy inheritance, and other selected access-control violations. Terraform plans also reveal drift in managed resources.
+
+**What prevents infrastructure deployments from accidentally destroying critical production resources?**
+
+Terraform lifecycle protections guard selected critical resources against accidental destruction. Resource imports and state address migrations also allow existing infrastructure to be brought under modular management without unnecessary recreation.
+
+**How is the correct backend authentication identity maintained during infrastructure changes?**
+
+Terraform verifies that the existing APIM managed identity matches the expected principal before managing gateway resources. This helps prevent deployment against an unintended gateway identity.
+
+**How can backend implementations change without breaking client integrations?**
+
+Client-facing API routes are defined independently of backend paths. APIM rewrites incoming requests to the appropriate backend handler, allowing backend routing changes without requiring clients to update their integrations.
+
+**How can new applications or automation workflows be onboarded without granting excessive permissions?**
+
+New clients can receive dedicated products, subscriptions, and access policies. API associations and approved-product lists determine exactly which APIs those clients may invoke.
+
 ## How Terraform builds gateway policies
 
 Terraform renders XML policies from three templates. The product template defines caller checks, the API template applies rules shared by all routes, and the operation template maps each route to a backend handler. **Terraform renders the configuration during deployment. APIM evaluates the resulting policies on each request.**
