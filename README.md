@@ -1,4 +1,4 @@
-# Enterprise Identity Security API Gateway
+# Azure Identity Security API Gateway
 
 ![Status](https://img.shields.io/badge/Status-In_Production-success)
 ![Terraform](https://img.shields.io/badge/Terraform-844FBA?style=flat&logo=terraform&logoColor=white)
