@@ -74,7 +74,7 @@ Both APIs authenticate to the same Function App. APIM obtains a token using its 
 ## Request workflow
 
 ```mermaid
-flowchart TD
+flowchart LR
     Request["Client request"] --> Product{"Valid subscription and<br/>product policy checks pass?"}
     Product -->|No| Reject["Reject at gateway"]
     Product -->|Yes| API{"Approved product and<br/>permitted source network?"}
@@ -90,77 +90,474 @@ The automated response API excludes the account application's product from its a
 
 ## Security & Design FAQ
 
-**What prevents an application authorized for account management from triggering an automated security response?**
+<table>
+  <tr>
+    <td width="60" align="center"><h2>01</h2></td>
+    <td>
+      <strong>How is access to individual APIs controlled?</strong>
+      <p>Each client group uses a subscription tied to an APIM product. Product associations define which APIs the subscription covers. Each API also checks the product against its own approved list.</p>
+<details>
+<summary>View implementation</summary>
 
-Each client group uses a subscription associated with a specific APIM product. Each API independently enforces an approved-product list, preventing clients from accessing APIs outside their assigned permissions.
+```xml
+<!-- Account API inbound policy -->
+<set-variable name="allowedProductIds" value="|account-app|engineering|" />
+<include-fragment fragment-id="require-approved-product" />
+<!-- Automated response API inbound policy -->
+<set-variable name="allowedProductIds" value="|automation|engineering|integration|" />
+<include-fragment fragment-id="require-approved-product" />
+```
 
-**What happens if someone obtains a valid API subscription key?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>02</h2></td>
+    <td>
+      <strong>What prevents unauthorized use of a valid subscription key?</strong>
+      <p>Subscription keys are only one layer of access control. Requests must also satisfy applicable source network restrictions, product authorization policies, and Microsoft Entra identity validation where configured.</p>
+<details>
+<summary>View implementation</summary>
 
-A subscription key alone does not guarantee access. Requests must also satisfy applicable source network restrictions, approved-product checks, and Microsoft Entra identity validation where configured.
+```hcl
+fragments = ["automation-network", "allowed-identity"]
+```
 
-**What prevents an all-access or API-scoped subscription from bypassing product-level security?**
+```xml
+<validate-azure-ad-token tenant-id="example-tenant"
+    header-name="Authorization"
+    failed-validation-httpcode="401">
+  <audiences>
+    <audience>api://example-gateway</audience>
+  </audiences>
+  <required-claims>
+    <claim name="oid" match="any">
+      <value>@(context.Variables.GetValueOrDefault&lt;string&gt;("allowedCallerObjectId", ""))</value>
+    </claim>
+  </required-claims>
+</validate-azure-ad-token>
+```
 
-The API policy returns HTTP 403 when a request lacks an approved product context. The read-only validator flags active subscriptions outside product scope and verifies that the built-in all-access subscription is suspended.
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>03</h2></td>
+    <td>
+      <strong>Why are subscriptions restricted to individual APIM products?</strong>
+      <p>Product-scoped subscriptions ensure that client-specific security policies are applied to incoming requests. Because API-scoped and all-access subscriptions can bypass product-level policies, the gateway explicitly rejects requests without an approved product. A read-only validator also checks for improperly scoped subscriptions and verifies that the built-in all-access subscription remains suspended.</p>
+<details>
+<summary>View implementation</summary>
 
-**What prevents someone from bypassing APIM and calling the Function App directly?**
+```xml
+<fragment>
+    <choose>
+        <when condition='@{
+            if (context.Subscription == null ||
+                String.IsNullOrEmpty(context.Subscription.Id) ||
+                context.Product == null ||
+                !context.Variables.ContainsKey("allowedProductIds"))
+            {
+                return true;
+            }
 
-The Function App is configured to accept requests only from the API gateway's managed identity through Microsoft Entra authentication. A Function key is required as an additional security layer, but possession of that key alone cannot bypass the managed identity requirement.
+            string allowed =
+                context.Variables["allowedProductIds"] as string;
 
-**How does APIM authenticate to backend services without storing credentials in its policy definitions?**
+            string productId = context.Product.Id;
 
-APIM uses its managed identity to obtain Microsoft Entra access tokens. The additional Function key is retrieved through a Key Vault-backed named value rather than embedded directly in the policy.
+            return String.IsNullOrEmpty(allowed) ||
+                   String.IsNullOrEmpty(productId) ||
+                   !allowed.Contains("|" + productId + "|");
+        }'>
+            <return-response>
+                <set-status code="403" reason="Forbidden" />
+                <set-header name="Content-Type" exists-action="override">
+                    <value>application/json</value>
+                </set-header>
+                <set-body>{"error":"Approved Product subscription required"}</set-body>
+            </return-response>
+        </when>
+    </choose>
+</fragment>
+```
 
-**What prevents clients from injecting their own backend credentials?**
+```powershell
+$master = @($subscriptions | Where-Object { $_.id -ieq "$id/subscriptions/master" })
+if ($master.Count -ne 1 -or $master[0].properties.state -ne 'suspended') {
+    Fail-Check 'Built-in All-access subscription /subscriptions/master must exist and be suspended.'
+}
+```
 
-APIM removes client subscription credentials and Function key query parameters before forwarding requests. It replaces the Function key header with its configured backend credential and uses its own managed identity for backend authentication.
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>04</h2></td>
+    <td>
+      <strong>How is direct access to the Function App prevented?</strong>
+      <p>App Service Authentication restricts the Function App to APIM's managed identity. HTTP triggers also require a Function key. The key alone cannot authorize a direct request.</p>
+<details>
+<summary>View implementation</summary>
 
-**How can backend credentials be updated without rewriting API policies?**
+```python
+changed.setdefault("platform", {})["enabled"] = True
+validation = changed.setdefault("globalValidation", {})
+validation["requireAuthentication"] = True
+validation["unauthenticatedClientAction"] = "Return401"
+validation["excludedPaths"] = []
+aad_new = changed.setdefault("identityProviders", {}).setdefault("azureActiveDirectory", {})
+aad_new["enabled"] = True
+validation_new = aad_new.setdefault("validation", {})
+policy = validation_new.setdefault("defaultAuthorizationPolicy", {})
+policy["allowedApplications"] = [client_id]
+policy.setdefault("allowedPrincipals", {})["identities"] = [object_id]
+```
 
-API policies reference a Key Vault-backed named value instead of a hardcoded secret. The versionless secret reference allows APIM to retrieve updated secret versions without changing the underlying policies.
+```python
+if binding.get("authLevel", "").lower() != "function":
+    fail(f"HTTP function {name} must use auth_level=FUNCTION; no source code was modified")
+```
 
-**What prevents unauthorized access to stored secrets?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>05</h2></td>
+    <td>
+      <strong>How does the gateway authenticate to backend services?</strong>
+      <p>APIM uses its managed identity to obtain Microsoft Entra access tokens for the backend. The gateway also supplies a dedicated Function key retrieved through a Key Vault-backed named value. Neither credential needs to be hardcoded into API policies.</p>
+<details>
+<summary>View implementation</summary>
 
-Azure Key Vault enforces role-based access control and network restrictions. APIM receives permission to read secrets, while the infrastructure deployment identity receives separate secret management permissions. Purge protection prevents permanent deletion during the retention period.
+```xml
+<authentication-managed-identity
+    resource='@((string)context.Variables["backendAudience"])'
+    ignore-error="false" />
+<set-header name="x-functions-key" exists-action="override">
+  <value>{{example-function-key}}</value>
+</set-header>
+```
 
-**How are both client-specific and API-specific restrictions enforced?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>06</h2></td>
+    <td>
+      <strong>How are client credentials separated from backend credentials?</strong>
+      <p>APIM removes the subscription key from the header and query string, deletes the caller's Function code, and overwrites the Function key header. It uses its own managed identity to authenticate to the backend.</p>
+<details>
+<summary>View implementation</summary>
 
-Product policies define the conditions under which a particular client may connect, while API policies independently determine which products may access that API. A request must satisfy both sets of requirements before reaching the backend.
+```xml
+<set-header name="Ocp-Apim-Subscription-Key" exists-action="delete" />
+<set-query-parameter name="subscription-key" exists-action="delete" />
+<set-header name="x-functions-key" exists-action="override">
+  <value>{{example-function-key}}</value>
+</set-header>
+<set-query-parameter name="code" exists-action="delete" />
+```
 
-**What prevents individual API operations from skipping security checks?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>07</h2></td>
+    <td>
+      <strong>How are backend secrets stored and managed?</strong>
+      <p>Azure Key Vault stores the dedicated Function key. Network rules restrict vault access, and separate roles let APIM read secrets and the deployment identity manage them. Purge protection prevents early permanent deletion. APIM references the secret without a version, so key updates require no policy changes.</p>
+<details>
+<summary>View implementation</summary>
 
-Operation policies inherit their parent policies through APIM's `<base />` element. This allows individual operations to customize routing without removing inherited authentication and authorization requirements. A read-only validator checks for missing policy inheritance.
+```hcl
+resource "azurerm_role_assignment" "gateway_reader" {
+  scope                = azurerm_key_vault.apim.id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = data.azurerm_api_management.existing.identity[0].principal_id
+}
+resource "azurerm_role_assignment" "deployment_writer" {
+  scope                = azurerm_key_vault.apim.id
+  role_definition_name = "Key Vault Secrets Officer"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+```
 
-**How is sensitive account information protected in diagnostic logs?**
+```hcl
+resource "azurerm_api_management_named_value" "function_key" {
+  count               = local.manage_function_secret ? 1 : 0
+  name                = local.function_key_named_value
+  display_name        = local.function_key_named_value
+  resource_group_name = var.context.resource_group
+  api_management_name = var.context.apim_name
+  secret              = true
+  value_from_key_vault {
+    secret_id = azurerm_key_vault_secret.function_key[0].versionless_id
+  }
+}
+```
 
-Service-wide diagnostics mask request query parameters, and the automated response API explicitly disables request and response body capture. This preserves operational visibility while reducing the risk of exposing sensitive account information and credentials.
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>08</h2></td>
+    <td>
+      <strong>How are security policies consistently enforced across APIs?</strong>
+      <p>Shared APIM fragments define network restrictions, identity checks, product authorization, and backend authentication. Terraform templates include the selected fragments in order. Each operation inherits its parent policies through <code>&lt;base /&gt;</code> before applying its own routing rules.</p>
+<details>
+<summary>View implementation</summary>
 
-**What happens if a developer accidentally makes subscriptions optional on a protected API?**
+```xml
+<policies>
+  <inbound>
+    <base />
+%{ for name, value in inputs ~}
+    <set-variable name="${name}" value="${value}" />
+%{ endfor ~}
+%{ for fragment in fragments ~}
+    <include-fragment fragment-id="${fragment}" />
+%{ endfor ~}
+  </inbound>
+  <backend><base /></backend>
+  <outbound><base /></outbound>
+  <on-error><base /></on-error>
+</policies>
+```
 
-Terraform rejects configurations that combine approved-product enforcement with optional subscriptions. It also verifies that approved products themselves require subscriptions.
+```xml
+<inbound>
+    <base />
+%{ for name, value in variables ~}
+    <set-variable name="${name}" value="${value}" />
+%{ endfor ~}
+%{ for fragment in fragments ~}
+    <include-fragment fragment-id="${fragment}" />
+%{ endfor ~}
+    ${inbound_xml}
+  </inbound>
+```
 
-**How is the correct order of security controls verified before deployment?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>09</h2></td>
+    <td>
+      <strong>How is sensitive information protected in application telemetry?</strong>
+      <p>Service-wide gateway diagnostics mask query parameters on incoming and backend requests. The automated response API uses W3C trace correlation and disables request and response body capture. Diagnostics still include client IP addresses.</p>
+<details>
+<summary>View implementation</summary>
 
-Terraform tests inspect the generated XML policies using mock providers. These tests verify that product authorization and network restrictions appear before backend authentication, without deploying or modifying Azure resources.
+```hcl
+# Service-wide request diagnostics
+frontend_request {
+  data_masking {
+    query_params {
+      mode  = "Hide"
+      value = "*"
+    }
+  }
+}
+# Automated response API diagnostics
+frontend_request  { body_bytes = 0 }
+frontend_response { body_bytes = 0 }
+backend_request   { body_bytes = 0 }
+backend_response  { body_bytes = 0 }
+```
 
-**How are security misconfigurations detected when someone makes changes directly in the Azure portal?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>10</h2></td>
+    <td>
+      <strong>How are insecure configurations prevented before deployment?</strong>
+      <p>Terraform rejects an API configuration that lists approved products but makes subscriptions optional. It also reads each approved product's settings and rejects products that allow access without a subscription.</p>
+<details>
+<summary>View implementation</summary>
 
-A read-only PowerShell validator independently examines the deployed gateway for overly permissive subscriptions, missing policy inheritance, and other selected access-control violations. Terraform plans also reveal drift in managed resources.
+```hcl
+# API resource
+precondition {
+  condition     = length(var.allowed_products) == 0 || var.subscription_required
+  error_message = "APIs using allowed_products must require subscriptions."
+}
+# Approved product data source
+postcondition {
+  condition     = self.subscription_required
+  error_message = "An allowed product must require subscriptions."
+}
+```
 
-**What prevents infrastructure deployments from accidentally destroying critical production resources?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>11</h2></td>
+    <td>
+      <strong>How are infrastructure and security policies tested without deploying to Azure?</strong>
+      <p>Terraform tests use mock providers to inspect the generated XML and verify that product and network checks precede backend authentication. Python tests simulate Azure responses to check provisioning behavior, including whether a repeat run leaves an existing Function key unchanged.</p>
+<details>
+<summary>View implementation</summary>
 
-Terraform lifecycle protections guard selected critical resources against accidental destruction. Resource imports and state address migrations also allow existing infrastructure to be brought under modular management without unnecessary recreation.
+```hcl
+assert {
+  condition = join(",", flatten(regexall(
+    "fragment-id=\"([^\"]+)\"",
+    azurerm_api_management_api_policy.this.xml_content
+  ))) == join(",", [
+    "require-approved-product",
+    "internal-network",
+    "remove-subscription-header",
+    "backend-managed-identity"
+  ])
+  error_message = "Unexpected API policy fragment order."
+}
+```
 
-**How is the correct backend authentication identity maintained during infrastructure changes?**
+```python
+def test_existing_key_is_read_only(self):
+    arm = FakeArm(DUMMY)
+    self.run_onboard(arm)
+    self.assertEqual(arm.puts, [])
+    self.assertEqual(arm.key, DUMMY)
+```
 
-Terraform verifies that the existing APIM managed identity matches the expected principal before managing gateway resources. This helps prevent deployment against an unintended gateway identity.
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>12</h2></td>
+    <td>
+      <strong>How are security controls validated in the running environment?</strong>
+      <p>A read-only PowerShell validator checks the deployed gateway for overly broad subscriptions, optional subscriptions, and missing policy inheritance. It reports violations and exits with a nonzero status. Terraform plans also show drift in managed resources.</p>
+<details>
+<summary>View implementation</summary>
 
-**How can backend implementations change without breaking client integrations?**
+```powershell
+$subscriptions = @(Get-Collection 'subscriptions')
+foreach ($subscription in $subscriptions) {
+    $p = $subscription.properties
+    $scope = ([string]$p.scope).TrimEnd('/').ToLowerInvariant()
+    if ($scope.StartsWith($id.ToLowerInvariant())) { $scope = $scope.Substring($id.Length) }
+    if ($p.state -notin @('active', 'suspended', 'submitted', 'rejected', 'cancelled', 'expired')) {
+        Fail-Check "Subscription $($subscription.name): missing or unknown state."
+    } elseif ($p.state -eq 'active' -and $scope -notmatch '^/products/[^/]+$') {
+        Fail-Check "Subscription $($subscription.name): active non-Product scope bypasses Product policies."
+    }
+    Write-Host "Subscription $($subscription.name): $($p.state)"
+}
+```
 
-Client-facing API routes are defined independently of backend paths. APIM rewrites incoming requests to the appropriate backend handler, allowing backend routing changes without requiring clients to update their integrations.
+```powershell
+foreach ($section in @('inbound', 'backend', 'outbound', 'on-error')) {
+    $nodes = @($document.SelectNodes("/policies/$section/*"))
+    $bases = @($document.SelectNodes("/policies/$section/base"))
+    if ($bases.Count -ne 1 -or $nodes.Count -eq 0 -or $nodes[0].Name -ne 'base') {
+        Fail-Check "$Path`: $section must start with one direct <base /> to preserve parent policies."
+    }
+}
+```
 
-**How can new applications or automation workflows be onboarded without granting excessive permissions?**
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>13</h2></td>
+    <td>
+      <strong>How is existing production infrastructure protected during deployments?</strong>
+      <p>Terraform uses <code>prevent_destroy</code> on selected resources to block plans that would destroy them while the rule remains in place. Imports bring existing resources under management, and <code>moved</code> blocks preserve their state when module addresses change. Terraform also checks the gateway's managed identity against the expected principal.</p>
+<details>
+<summary>View implementation</summary>
 
-New clients can receive dedicated products, subscriptions, and access policies. API associations and approved-product lists determine exactly which APIs those clients may invoke.
+```hcl
+# Lifecycle rule on protected resources
+lifecycle {
+  prevent_destroy = true
+}
+
+moved {
+  from = module.apis.azurerm_api_management_api.accounts
+  to   = module.apis.module.accounts.azurerm_api_management_api.this
+}
+
+data "azurerm_api_management" "existing" {
+  name                = local.azure.apim.name
+  resource_group_name = local.azure.apim.resourceGroup
+  lifecycle {
+    postcondition {
+      condition     = self.identity[0].principal_id == local.azure.apim.managedIdentityObjectId
+      error_message = "Unexpected gateway identity."
+    }
+  }
+}
+```
+
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>14</h2></td>
+    <td>
+      <strong>How are backend changes made without disrupting existing clients?</strong>
+      <p>Client-facing routes and backend paths are configured separately. APIM rewrites the request path before forwarding it, so a handler can move without changing the route clients call.</p>
+<details>
+<summary>View implementation</summary>
+
+```hcl
+get = {
+  display_name  = "Get User"
+  method        = "POST"
+  frontend_path = "/lookup"
+  backend_path  = "/api/accounts"
+}
+```
+
+```xml
+<!-- Template for the client-facing lookup operation -->
+<rewrite-uri template="${backend_path}" copy-unmatched-params="true" />
+```
+
+</details>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><h2>15</h2></td>
+    <td>
+      <strong>How does the architecture support new APIs and clients?</strong>
+      <p>Reusable Terraform modules define APIs, products, subscriptions, and backend integrations. A new client group can receive a dedicated product with its own network and identity checks. Product associations and API approval lists limit which workflows it can invoke.</p>
+<details>
+<summary>View implementation</summary>
+
+```hcl
+module "response_automation" {
+  source            = "../modules/product"
+  context           = var.context
+  fragment_names    = var.fragment_names
+  managed_api_names = var.managed_api_names
+
+  product_id            = "automation"
+  display_name          = "Response automation"
+  description           = "Access to the automated response API."
+  published             = false
+  subscription_required = true
+
+  create_subscription       = true
+  subscription_display_name = "Response automation"
+
+  apis      = ["response-api"]
+  fragments = ["automation-network", "allowed-identity"]
+  fragment_inputs = {
+    allowedCallerObjectId = "example-client"
+  }
+}
+```
+
+</details>
+    </td>
+  </tr>
+</table>
 
 ## How Terraform builds gateway policies
 
