@@ -144,8 +144,8 @@ fragments = ["automation-network", "allowed-identity"]
   <tr>
     <td align="center"><h2>03</h2></td>
     <td>
-      <strong>Why are subscriptions restricted to individual APIM products?</strong>
-      <p>Product-scoped subscriptions ensure that client-specific security policies are applied to incoming requests. Because API-scoped and all-access subscriptions can bypass product-level policies, the gateway explicitly rejects requests without an approved product. A read-only validator also checks for improperly scoped subscriptions and verifies that the built-in all-access subscription remains suspended.</p>
+      <strong>Why does the gateway require product-scoped subscriptions?</strong>
+      <p>Azure API Management allows subscription keys to be issued for individual products, individual APIs, or all APIs. However, only product-scoped subscriptions enforce product-level security policies. To prevent clients from bypassing these controls, the gateway explicitly rejects requests that are not associated with an approved product.</p>
 <details>
 <summary>View implementation</summary>
 
