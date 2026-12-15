@@ -12,7 +12,7 @@
 
 This **production API gateway** controls access to an enterprise security team's account management and automated identity response workflows. Azure API Management (APIM) enforces access policies for internal applications, engineering tools, and security automation systems.
 
-Both workflows run in a shared Azure Function App. The gateway assigns permissions by client group so that access to account lookup and update operations does not automatically grant permission to trigger an automated response.
+A shared Azure Function App hosts the identity workflows. The gateway assigns permissions by client group so that access to account lookup and update operations does not automatically grant permission to trigger an automated response.
 
 Reusable Terraform modules manage API definitions, subscriptions, access policies, and backend routing. The configuration also provisions Azure Key Vault and Application Insights. Gateway configuration changes can be deployed independently of the existing APIM service and Function App.
 
@@ -56,9 +56,9 @@ flowchart TB
     Gateway -. Diagnostics .-> Insights["Application Insights"]
 ```
 
-The production configuration assigns each client group a separate APIM product and subscription. Authorized engineers can access both APIs. The account management application can invoke only the account API, and automation clients can invoke only the response API.
+The production configuration assigns each client group a separate APIM product and subscription. Authorized engineers can access the APIs assigned to the engineering product. The account management application can invoke only the account API, and automation clients can invoke only the response API.
 
-Both APIs authenticate to the same Function App. APIM obtains a token using its managed identity and supplies a dedicated Function key through a Key Vault-backed named value. The Function App owns the business logic and decides how to process each request.
+APIM authenticates requests to the shared Function App. APIM obtains a token using its managed identity and supplies a dedicated Function key through a Key Vault-backed named value. The Function App owns the business logic and decides how to process each request.
 
 ## Core capabilities
 
@@ -839,7 +839,7 @@ run "guard_rejects_subscription_optional_api" {
 
 </details>
 
-Together, these tests check both the policy that Terraform would publish and a configuration that must stop before deployment.
+These tests verify the generated policy and confirm that Terraform rejects invalid configurations before deployment.
 
 ## Security and operational design
 
@@ -851,13 +851,13 @@ The API module places the approved-product check before other API fragments. For
 
 ### Backend authentication and secret management
 
-A Python provisioning utility configures App Service Authentication to accept the gateway's managed identity and creates or reuses a dedicated Function host key. Terraform manages the corresponding Key Vault secret and APIM named value. Both APIs reference the same named value, so they share one credential lifecycle.
+A Python provisioning utility configures App Service Authentication to accept the gateway's managed identity and creates or reuses a dedicated Function host key. Terraform manages the corresponding Key Vault secret and APIM named value. APIs that use the shared Function key reference a single named value, so key rotation requires no changes to individual policies.
 
 The vault uses role-based access control, network restrictions, and purge protection. APIM receives permission to read secrets. The Terraform deployment identity has a separate role for managing them.
 
 ### Diagnostics
 
-The service-wide diagnostic configuration masks query parameters on incoming and backend requests. The automated response API has a separate diagnostic configuration that uses W3C trace correlation and captures zero bytes of request and response bodies on both sides of the gateway. Diagnostics include client IP addresses, so telemetry still requires restricted access.
+The service-wide diagnostic configuration masks query parameters on incoming and backend requests. The automated response API has a separate diagnostic configuration that uses W3C trace correlation and disables request and response body capture for client and backend traffic. Diagnostics include client IP addresses, so telemetry still requires restricted access.
 
 ## Production change management and validation
 
