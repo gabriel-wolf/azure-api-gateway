@@ -7,7 +7,6 @@
 ![Microsoft Entra ID](https://img.shields.io/badge/Microsoft_Entra_ID-5E5E5E)
 ![Azure Key Vault](https://img.shields.io/badge/Azure_Key_Vault-0078D4)
 ![Python](https://img.shields.io/badge/Python-3776AB?style=flat&logo=python&logoColor=white)
-![PowerShell](https://img.shields.io/badge/PowerShell-5391FE)
 
 ## Production overview
 
